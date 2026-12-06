@@ -219,6 +219,10 @@ static int auth_command(int argc, char **argv) {
 
 static void bridge_shutdown_at_exit(void) {
 	if (!bridge_active()) return;
+	if (bridge_starting()) { // never got session_start, nothing to shut down cleanly
+		bridge_stop();
+		return;
+	}
 	yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
 	bridge_request("shutdown", d, NULL, NULL);
 	yyjson_mut_doc_free(d);
@@ -229,6 +233,24 @@ static void on_sigint(int s) {
 	(void)s;
 	if (A.abort_flag) _exit(130);
 	A.abort_flag = 1;
+}
+
+// bridge init finished (in the background for the TUI): activate extension tools and start the session
+static const char *g_tools_cli, *g_exclude;
+static bool g_no_tools, g_opened;
+static void on_bridge_ready(void) {
+	// extension tools join the active set like pi (registered tools activate unless hidden/defaultActive=false)
+	for (size_t i = 0; i < NEXT_TOOLS && !g_no_tools; i++) {
+		if (EXT_TOOLS[i].hidden || EXT_TOOLS[i].default_inactive) continue;
+		if (g_tools_cli && !strchr(g_tools_cli, '+') && !strstr(g_tools_cli, EXT_TOOLS[i].name)) continue;
+		if (g_exclude && strstr(g_exclude, EXT_TOOLS[i].name)) continue;
+		A.tools = xrealloc(A.tools, sizeof(char *) * (A.ntools + 1));
+		A.tools[A.ntools++] = xstrdup(EXT_TOOLS[i].name);
+	}
+	bridge_sync_state();
+	yyjson_mut_val *ev = ev_new("session_start");
+	mset_str(DOC, ev, "reason", g_opened ? "resume" : "startup");
+	bridge_emit("session_start", ev);
 }
 
 int main(int argc, char **argv) {
@@ -372,21 +394,11 @@ int main(int argc, char **argv) {
 	if (!model) die("No models available. Set an API key (e.g. ANTHROPIC_API_KEY, OPENROUTER_API_KEY) or run `cpi auth login anthropic`.");
 	agent_init(model, thinking);
 	resolve_tools(tools_cli, exclude, no_tools);
+	g_tools_cli = tools_cli, g_exclude = exclude, g_no_tools = no_tools, g_opened = opened;
+	bool tui = interactive && !print;
 	if (getenv("CPI_NO_BRIDGE") == NULL && bridge_wanted(ext_paths, next_paths, no_ext) &&
-	    bridge_start(ext_paths, next_paths, no_ext, !strcmp(mode, "rpc") ? "rpc" : interactive && !print ? "interactive" : "print")) {
-		// extension tools join the active set like pi (registered tools activate unless hidden/defaultActive=false)
-		for (size_t i = 0; i < NEXT_TOOLS && !no_tools; i++) {
-			if (EXT_TOOLS[i].hidden || EXT_TOOLS[i].default_inactive) continue;
-			if (tools_cli && !strchr(tools_cli, '+') && !strstr(tools_cli, EXT_TOOLS[i].name)) continue;
-			if (exclude && strstr(exclude, EXT_TOOLS[i].name)) continue;
-			A.tools = xrealloc(A.tools, sizeof(char *) * (A.ntools + 1));
-			A.tools[A.ntools++] = xstrdup(EXT_TOOLS[i].name);
-		}
-		bridge_sync_state();
-		yyjson_mut_val *ev = ev_new("session_start");
-		mset_str(DOC, ev, "reason", opened ? "resume" : "startup");
-		bridge_emit("session_start", ev);
-	}
+	    bridge_start(ext_paths, next_paths, no_ext, !strcmp(mode, "rpc") ? "rpc" : tui ? "interactive" : "print", on_bridge_ready) && !tui)
+		bridge_wait_ready(); // print/json/rpc: nothing to show meanwhile, keep startup order identical to pi
 	// record model/thinking at session start like pi
 	const char *sp = NULL, *sm = NULL, *st = NULL;
 	session_context_settings(&sp, &sm, &st);

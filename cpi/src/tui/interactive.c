@@ -1707,6 +1707,7 @@ static bool run_command(const char *text) {
 		notice(R_warning, "/%s is not available in cpi yet", cmd);
 	} else {
 		handled = false;
+		bridge_wait_ready(); // extension commands register when the background bridge init finishes
 		for (size_t i = 0; i < NEXT_CMDS; i++)
 			if (!strcmp(EXT_CMDS[i].name, cmd)) {
 				yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);

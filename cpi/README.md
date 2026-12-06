@@ -16,7 +16,7 @@ Measured on this machine (best of 3, mock LLM server, full prompt round trip wit
 | `-p` round trip, 4 pi packages + `mcp.json` | 1610 ms, 261 MB | 1751 ms, 257 MB (Node bridge) |
 | install size | 166 MB + Node | 2.3 MB binary (+ pi install for the bridge) |
 
-TypeScript extensions run in a Node subprocess, so with extensions configured the bridge dominates startup and memory, and cpi is no faster than pi. Without extensions, or with `CPI_NO_BRIDGE=1`, no Node process starts.
+TypeScript extensions run in a Node subprocess, so with extensions configured the bridge dominates memory and the `-p` round trip. The interactive TUI does not wait for it: the bridge loads in the background, and the TUI appears in about 60 ms instead of about 5 s. A prompt or extension command sent before the extensions finish loading waits for them. Without extensions, or with `CPI_NO_BRIDGE=1`, no Node process starts.
 
 ## Build
 
@@ -74,6 +74,5 @@ make install    # ~/.local/bin/cpi and ~/.local/share/cpi/bridge/host.mjs
 - Newer Anthropic catalog features are not implemented and not tested against the real API (no key here): mid-conversation effort (`supportsMidConvoEffort`), native tool changes, `strict` tools, `fallbacks`, message threads. cpi sends adaptive thinking with a single `output_config.effort`, so later system-prompt changes are folded into the leading prompt.
 - `--models` and `enabledModels` (model cycling scope) are ignored. Ctrl+P cycles every authenticated model.
 - RPC: `export_html` is missing. Extension UI requests are forwarded as notifications only; RPC clients cannot answer extension dialogs.
-- Bridge startup is synchronous, so the TUI appears only after extensions load. Loading them in the background is the obvious next step.
 - Project-settings resource paths resolve from the agent dir instead of `.pi/`, and project resource lists replace the user's lists instead of combining with them.
 - OAuth refresh for providers other than Anthropic. Their stored tokens are used until they expire; refresh them with pi.
