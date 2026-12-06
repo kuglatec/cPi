@@ -29,10 +29,22 @@ static yyjson_doc *last_doc; // keeps the last result alive
 static char **events;
 static size_t nevents;
 static char *pending_user;
+// init runs in the background: the TUI shows at once; anything that needs the bridge waits for it
+static char init_id[32];
+static bool starting, reading; // reading: a blocking read loop owns the pipe, so bridge_poll must not steal lines
+static void (*on_ready)(void);
+
+static void report(const char *msg, const char *type) {
+	if (BRIDGE_UI.notify) BRIDGE_UI.notify(msg, type);
+	else fprintf(stderr, "%s\n", msg);
+}
 
 bool bridge_active(void) { return child > 0; }
 
+bool bridge_starting(void) { return child > 0 && starting; }
+
 bool bridge_has_event(const char *type) {
+	bridge_wait_ready();
 	for (size_t i = 0; i < nevents; i++)
 		if (!strcmp(events[i], type)) return true;
 	return false;
@@ -297,6 +309,7 @@ static void dispatch_line(char *line, const char *want_id, yyjson_doc **out) {
 }
 
 yyjson_val *bridge_request(const char *type, yyjson_mut_doc *d, yyjson_mut_val *payload, char **err) {
+	bridge_wait_ready();
 	if (!bridge_active()) {
 		if (err) *err = xstrdup("extension bridge not running");
 		return NULL;
@@ -308,12 +321,15 @@ yyjson_val *bridge_request(const char *type, yyjson_mut_doc *d, yyjson_mut_val *
 	mset_str(d, msg, "type", type);
 	write_line(msg);
 	yyjson_doc *res = NULL;
+	bool was_reading = reading;
+	reading = true;
 	while (!res && bridge_active()) {
 		char *line = read_line(-1);
 		if (!line) break;
 		dispatch_line(line, id, &res);
 		free(line);
 	}
+	reading = was_reading;
 	if (!res) {
 		if (err) *err = xstrdup("extension bridge exited");
 		return NULL;
@@ -328,13 +344,37 @@ yyjson_val *bridge_request(const char *type, yyjson_mut_doc *d, yyjson_mut_val *
 	return yyjson_obj_get(root, "data");
 }
 
+static void finish_init(yyjson_doc *res);
+
 void bridge_poll(void) {
-	if (!bridge_active()) return;
+	if (!bridge_active() || reading) return;
+	bool was_starting = starting;
 	for (;;) {
 		char *line = read_line(0);
-		if (!line) return;
-		dispatch_line(line, NULL, NULL);
+		if (!line) break;
+		yyjson_doc *res = NULL;
+		dispatch_line(line, starting ? init_id : NULL, &res);
 		free(line);
+		if (res) finish_init(res);
+	}
+	if (was_starting && !bridge_active()) report("cpi: extension bridge exited during startup (see cpi-bridge.log)", "error");
+}
+
+void bridge_wait_ready(void) {
+	if (!bridge_starting() || reading) return;
+	yyjson_doc *res = NULL;
+	reading = true;
+	while (!res && bridge_active()) {
+		char *line = read_line(-1);
+		if (!line) break;
+		dispatch_line(line, init_id, &res);
+		free(line);
+	}
+	reading = false;
+	if (res) finish_init(res);
+	else {
+		starting = false;
+		report("cpi: extension bridge exited during startup (see cpi-bridge.log)", "error");
 	}
 }
 
@@ -364,7 +404,7 @@ void bridge_sync_state(void) {
 	yyjson_mut_doc_free(d);
 }
 
-bool bridge_start(const char **ext_paths, size_t n, bool no_extensions, const char *mode) {
+bool bridge_start(const char **ext_paths, size_t n, bool no_extensions, const char *mode, void (*ready)(void)) {
 	char *host = find_host();
 	if (!host) {
 		fprintf(stderr, "cpi: extensions configured but bridge/host.mjs not found (set CPI_BRIDGE)\n");
@@ -407,14 +447,26 @@ bool bridge_start(const char **ext_paths, size_t n, bool no_extensions, const ch
 	mset_bool(d, p, "noExtensions", no_extensions);
 	mset_bool(d, p, "trusted", G.trusted);
 	mset_str(d, p, "mode", mode);
-	char *err = NULL;
-	yyjson_val *r = bridge_request("init", d, p, &err);
+	snprintf(init_id, sizeof init_id, "c%ld", next_id++);
+	mset_str(d, p, "id", init_id);
+	mset_str(d, p, "type", "init");
+	write_line(p);
 	yyjson_mut_doc_free(d);
-	if (!r) {
-		fprintf(stderr, "cpi: extension bridge failed: %s\n", err ? err : "unknown error");
-		free(err);
+	on_ready = ready;
+	starting = true;
+	return true;
+}
+
+static void finish_init(yyjson_doc *res) {
+	starting = false;
+	yyjson_val *root = yyjson_doc_get_root(res), *r = yyjson_obj_get(root, "data");
+	if (!jbool(root, "ok", false)) {
+		char *m = xasprintf("cpi: extension bridge failed: %s", jstr(root, "error") ? jstr(root, "error") : "unknown error");
+		report(m, "error");
+		free(m);
+		yyjson_doc_free(res);
 		bridge_stop();
-		return false;
+		return;
 	}
 	yyjson_val *ev = yyjson_obj_get(r, "events"), *x;
 	size_t i, m;
@@ -448,8 +500,13 @@ bool bridge_start(const char **ext_paths, size_t n, bool no_extensions, const ch
 		EXT_CMDS[NEXT_CMDS++].description = jstr(x, "description") ? xstrdup(jstr(x, "description")) : NULL;
 	}
 	yyjson_val *errs = yyjson_obj_get(r, "errors");
-	yyjson_arr_foreach(errs, i, m, x) fprintf(stderr, "Extension load error: %s\n", yyjson_get_str(x));
-	return true;
+	yyjson_arr_foreach(errs, i, m, x) {
+		char *msg = xasprintf("Extension load error: %s", yyjson_get_str(x));
+		report(msg, "error");
+		free(msg);
+	}
+	yyjson_doc_free(res);
+	if (on_ready) on_ready();
 }
 
 void bridge_stop(void) {
@@ -462,4 +519,5 @@ void bridge_stop(void) {
 		waitpid(child, &st, 0);
 	}
 	child = -1;
+	starting = false;
 }

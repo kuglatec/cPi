@@ -31,8 +31,12 @@ typedef struct {
 extern bridge_ui_t BRIDGE_UI;
 
 bool bridge_wanted(const char **ext_paths, size_t n, bool no_extensions);
-bool bridge_start(const char **ext_paths, size_t n, bool no_extensions, const char *mode);
+// Launches the bridge and returns without waiting; init finishes in bridge_poll or the first bridge call,
+// which then registers tools/commands and runs ready() (may be NULL).
+bool bridge_start(const char **ext_paths, size_t n, bool no_extensions, const char *mode, void (*ready)(void));
 bool bridge_active(void);
+bool bridge_starting(void);    // launched, init not finished
+void bridge_wait_ready(void);  // block until init finishes (no-op when not starting)
 bool bridge_has_event(const char *type);
 // synchronous request; returns data value (valid until next request) or NULL; *err set on failure
 yyjson_val *bridge_request(const char *type, yyjson_mut_doc *d, yyjson_mut_val *payload, char **err);
